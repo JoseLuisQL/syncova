@@ -778,8 +778,14 @@ export class ValeGenerationService {
           if (!vacuna) continue;
 
           // Buscar configuración de jeringas (simplificado - restaurar según dosis por frasco)
-          const configResult = await ConfiguracionJeringaVacunaService.getConfiguracionEfectiva(vacunaId, valeExistente.centroAcopioId, false);
-          
+          // Se incluyen jeringas inactivas: pudieron desactivarse después de generar el vale
+          const configResult = await ConfiguracionJeringaVacunaService.getConfiguracionEfectiva(
+            vacunaId,
+            valeExistente.centroAcopioId,
+            false,
+            { incluirJeringasInactivas: true }
+          );
+
           if (!configResult.success || !configResult.data || configResult.data.length === 0) {
             console.log(`ℹ️ [ValeGenerationService] No hay configuración de jeringas para ${datosVacuna.vacunaNombre}`);
             continue;
@@ -789,6 +795,23 @@ export class ValeGenerationService {
             const cantidadJeringas = cantidadVacunas * (jeringaConfig.multiplicador || 1);
 
             if (cantidadJeringas <= 0) continue;
+
+            // Restaurar solo jeringas que realmente salieron con este vale
+            // (evita devolver stock de jeringas inactivas que nunca se descontaron)
+            const salidaRegistrada = await tx.kardex.findFirst({
+              where: {
+                tipo: 'jeringa',
+                itemId: jeringaConfig.jeringaId,
+                tipoMovimiento: TipoMovimientoKardex.salida,
+                numeroDocumento: valeExistente.numero
+              },
+              select: { id: true }
+            });
+
+            if (!salidaRegistrada) {
+              console.log(`⏭️ [ValeGenerationService] Jeringa ${jeringaConfig.jeringaId} sin salida registrada en vale ${valeExistente.numero} - no se restaura`);
+              continue;
+            }
 
             // Obtener stock total de jeringa
             if (!(jeringaConfig.jeringaId in stockTotalJeringas)) {

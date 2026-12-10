@@ -520,14 +520,28 @@ export class ConfiguracionJeringaVacunaService {
   /**
    * Obtener configuración efectiva para una vacuna en un centro específico
    * Aplica la lógica de fallback: centro específico -> defecto -> sistema
+   *
+   * Las jeringas en estado `inactivo` se excluyen del resultado: no deben
+   * descontarse de stock ni aparecer en los vales/exportaciones. La precedencia
+   * (centro -> defecto) se decide por la existencia de configuración activa,
+   * de modo que desactivar una jeringa solo la retira, sin cambiar el origen.
+   *
+   * @param opciones.incluirJeringasInactivas Solo para procesos históricos
+   *   (p. ej. reversión de vales) que necesitan ver jeringas ya desactivadas.
    */
   static async getConfiguracionEfectiva(
     vacunaId: string,
     centroAcopioId?: string,
-    usarFallbackSistema: boolean = true
+    usarFallbackSistema: boolean = true,
+    opciones: { incluirJeringasInactivas?: boolean } = {}
   ): Promise<ServiceResult<ConfiguracionCalculada[]>> {
+    const incluirInactivas = opciones.incluirJeringasInactivas === true;
+    const esJeringaUtilizable = (estado: string): boolean => incluirInactivas || estado === 'activo';
+
     try {
       let configuraciones: ConfiguracionCalculada[] = [];
+      let existeConfigCentro = false;
+      let existeConfigDefecto = false;
 
       // 1. Intentar obtener configuración específica del centro
       if (centroAcopioId) {
@@ -537,10 +551,15 @@ export class ConfiguracionJeringaVacunaService {
             vacunaId,
             activo: true
           },
+          include: { jeringa: { select: { estado: true } } },
           orderBy: { prioridad: 'asc' }
         });
 
-        configuraciones = configCentro.map(config => ({
+        existeConfigCentro = configCentro.length > 0;
+
+        configuraciones = configCentro
+          .filter(config => esJeringaUtilizable(config.jeringa.estado))
+          .map(config => ({
           vacunaId: config.vacunaId,
           jeringaId: config.jeringaId,
           multiplicador: Number(config.multiplicador),
@@ -551,16 +570,21 @@ export class ConfiguracionJeringaVacunaService {
       }
 
       // 2. Si no hay configuración específica, usar configuración por defecto
-      if (configuraciones.length === 0) {
+      if (!existeConfigCentro) {
         const configDefecto = await prisma.configuracionJeringaVacunaDefecto.findMany({
           where: {
             vacunaId,
             activo: true
           },
+          include: { jeringa: { select: { estado: true } } },
           orderBy: { prioridad: 'asc' }
         });
 
-        configuraciones = configDefecto.map(config => ({
+        existeConfigDefecto = configDefecto.length > 0;
+
+        configuraciones = configDefecto
+          .filter(config => esJeringaUtilizable(config.jeringa.estado))
+          .map(config => ({
           vacunaId: config.vacunaId,
           jeringaId: config.jeringaId,
           multiplicador: Number(config.multiplicador),
@@ -571,7 +595,9 @@ export class ConfiguracionJeringaVacunaService {
       }
 
       // 3. Si no hay ninguna configuración y se permite fallback, usar configuración del sistema (1:1)
-      if (configuraciones.length === 0 && usarFallbackSistema) {
+      // (solo si no existe ninguna configuración; si existía pero sus jeringas
+      // están inactivas, se respeta la decisión y no se sustituye por otra)
+      if (!existeConfigCentro && !existeConfigDefecto && usarFallbackSistema) {
         // Obtener la primera jeringa activa como fallback
         const jeringaFallback = await prisma.jeringa.findFirst({
           where: { estado: 'activo' },
